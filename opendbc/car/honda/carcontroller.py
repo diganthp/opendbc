@@ -20,6 +20,10 @@ from opendbc.sunnypilot.car.honda.icbm import IntelligentCruiseButtonManagementI
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
+# Bosch brake hold, in 50Hz frames. The delay covers the wheels still turning after speed first reads zero
+BOSCH_STOP_HOLD_DELAY = 25  # 0.5 s
+BOSCH_STOP_HOLD_STEP = 0.02  # 1 m/s^3
+
 
 def compute_gb_honda_bosch(accel, speed):
   # TODO returns 0s, is unused
@@ -162,6 +166,22 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                                    neg_limit=-2.0,
                                    rate=50)
     self.brake_pid.reset()
+    self.stop_hold_frames = 0
+    self.stop_hold_accel = 0.0
+
+  def update_stop_hold(self, stopping, standstill, targetaccel):
+    # Once stopped, never ease off the brakes until told to go, and firm them up so the car can't creep or roll
+    if not stopping or not (standstill or self.stop_hold_frames > 0):
+      self.stop_hold_frames = 0
+      self.stop_hold_accel = 0.0
+      return targetaccel
+
+    self.stop_hold_frames += 1
+    hold_accel = min(self.stop_hold_accel, targetaccel)
+    if self.stop_hold_frames > BOSCH_STOP_HOLD_DELAY:
+      hold_accel = min(hold_accel, max(self.stop_hold_accel - BOSCH_STOP_HOLD_STEP, self.CP.stopAccel))
+    self.stop_hold_accel = hold_accel
+    return hold_accel
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, self.CP, CC, CC_SP)
@@ -275,15 +295,24 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         ts = self.frame * DT_CTRL
 
         if self.CP.carFingerprint in HONDA_BOSCH:
-          if (accel < min_gas) and (1e-3 < CS.out.vEgo < 3.0):
-            brake_addon = self.brake_pid.update(error = accel - CS.out.aEgo, speed = CS.out.vEgo)
-            targetaccel = min(accel,accel + brake_addon)
+          stopping = actuators.longControlState == LongCtrlState.stopping
+
+          if (accel < min_gas) and (CS.out.vEgo < 3.0):
+            # speed reads zero slightly before the wheels stop, so keep the extra brake there instead of dropping it
+            if CS.out.vEgo > 1e-3:
+              self.brake_pid.update(error = accel - CS.out.aEgo, speed = CS.out.vEgo)
           else:
             self.brake_pid.reset()
-            targetaccel = accel
+          targetaccel = min(accel, accel + self.brake_pid.control)
+          targetaccel = self.update_stop_hold(stopping and CC.longActive, CS.out.standstill, targetaccel)
 
           self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
-          gas_pedal_force = accel + wind_brake_ms2 * self.windfactor + hill_brake # not using self.accel since pid resets w gas pedal
+          # includes the extra brake, otherwise a slight uphill keeps the brakes off no matter how much of it is asked for
+          gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake
+          # near a stop a negative target must never turn into gas, or the car surges and stops twice on a slight uphill
+          # (seen on an 11th gen Accord by eyezenheim2, opendbc 15a64f55)
+          if (targetaccel < min_gas) and (CS.out.vEgo < 3.0):
+            gas_pedal_force = min(gas_pedal_force, targetaccel)
 
           # live-learn gas pedal adjustments when openpilot is controlling gas
           if (actuators.longControlState == LongCtrlState.pid) and (not CS.out.gasPressed):
@@ -321,7 +350,6 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           self.gas = min(self.gas, max_gas)
           self.bosch_last_gas = self.gas
 
-          stopping = actuators.longControlState == LongCtrlState.stopping
           self.stopping_counter = self.stopping_counter + 1 if stopping else 0
           can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
                                                         self.stopping_counter, self.CP, gas_pedal_force))
