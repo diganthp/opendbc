@@ -7,6 +7,7 @@ from openpilot.common.params import Params
 
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.values import CAR, CruiseButtons, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS, \
                                      HONDA_BOSCH_TJA_CONTROL, HONDA_NIDEC_ALT_PCM_ACCEL, CarControllerParams
@@ -168,6 +169,28 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.brake_pid.reset()
     self.stop_hold_frames = 0
     self.stop_hold_accel = 0.0
+    self.radar_disable_counter = 0
+
+  def update_radar_disable(self, CS):
+    # Silence the stock radar and keep it that way. On CAN FD this only starts once the relay is open: the radar keeps the
+    # brake module supplied with ACC_CONTROL until then, and ours starts a few frames after it stops. The brake module latches
+    # CRUISE_FAULT for the whole drive after ~110 ms without. Sequence from mvl-boston/opendbc PR 618
+    can_sends = []
+    if CS.stock_acc_alive:
+      if CS.canfd_relay_open:
+        if self.radar_disable_counter % 50 == 0:
+          # extended diagnostic session, needed before the next one
+          can_sends.append(CanData(0x18DAB0F1, b"\x02\x10\x03\x00\x00\x00\x00\x00", self.CAN.pt))
+        elif self.radar_disable_counter % 50 == 5:
+          # communication control: disable rx and tx, no response. Retried every 0.5 s
+          can_sends.append(CanData(0x18DAB0F1, b"\x03\x28\x83\x03\x00\x00\x00\x00", self.CAN.pt))
+        self.radar_disable_counter += 1
+    else:
+      self.radar_disable_counter = 0
+      if self.frame % 10 == 0:
+        # tester present - w/ no response (keeps radar disabled)
+        can_sends.append(make_tester_present_msg(0x18DAB0F1, self.CAN.pt, suppress_response=True))
+    return can_sends
 
   def update_stop_hold(self, stopping, standstill, targetaccel):
     # Once stopped, never ease off the brakes until told to go, and firm them up so the car can't creep or roll
@@ -231,10 +254,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # Send CAN commands
     can_sends = []
 
-    # tester present - w/ no response (keeps radar disabled)
     if self.CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and self.CP.openpilotLongitudinalControl:
-      if self.frame % 10 == 0:
-        can_sends.append(make_tester_present_msg(0x18DAB0F1, self.CAN.pt, suppress_response=True))
+      can_sends.extend(self.update_radar_disable(CS))
 
     # Send steering command.
     can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
@@ -351,8 +372,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           self.bosch_last_gas = self.gas
 
           self.stopping_counter = self.stopping_counter + 1 if stopping else 0
-          can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
-                                                        self.stopping_counter, self.CP, gas_pedal_force))
+          if not CS.stock_acc_alive:
+            can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
+                                                          self.stopping_counter, self.CP, gas_pedal_force))
         else:
           apply_brake = np.clip(self.brake_last - wind_brake, 0.0, 1.0)
           apply_brake = int(np.clip(apply_brake * self.params.NIDEC_BRAKE_MAX, 0, self.params.NIDEC_BRAKE_MAX - 1))
@@ -386,7 +408,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         if (accel >= 0.01) and (CS.out.vEgo < 4.0) and (pcm_speed < 25.0 / 3.6):
           pcm_speed = 25.0 / 3.6
 
-      if self.CP.openpilotLongitudinalControl:
+      if self.CP.openpilotLongitudinalControl and not CS.stock_acc_alive:
         # On Nidec, this also controls longitudinal positive acceleration
         can_sends.append(hondacan.create_acc_hud(self.packer, self.CAN.pt, self.CP, CC.enabled, pcm_speed, pcm_accel,
                                                  hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud, speed_control))
@@ -400,7 +422,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
       if self.CP.openpilotLongitudinalControl:
         # TODO: combining with create_acc_hud block above will change message order and will need replay logs regenerated
-        if self.CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS):
+        if self.CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and not CS.stock_acc_alive:
           can_sends.append(hondacan.create_radar_hud(self.packer, self.CAN.pt))
         if self.CP.carFingerprint == CAR.HONDA_CIVIC_BOSCH:
           can_sends.append(hondacan.create_legacy_brake_command(self.packer, self.CAN.pt))

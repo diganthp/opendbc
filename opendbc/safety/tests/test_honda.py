@@ -541,6 +541,7 @@ class TestHondaBoschLongSafety(HondaButtonEnableBase, TestHondaBoschSafetyBase):
   MAX_GAS = 2000
   MAX_ACCEL = 2.0  # accel is used for brakes, but openpilot can set positive values
   MIN_ACCEL = -3.5
+  RADAR_DISABLE_ALLOWED = False
 
   STEER_BUS = 1
   TX_MSGS = [[0xE4, 1], [0x1DF, 1], [0x1EF, 1], [0x1FA, 1], [0x30C, 1], [0x33D, 1], [0x33DA, 1], [0x33DB, 1], [0x39F, 1], [0x18DAB0F1, 1]]
@@ -571,6 +572,20 @@ class TestHondaBoschLongSafety(HondaButtonEnableBase, TestHondaBoschSafetyBase):
 
     not_tester_present = libsafety_py.make_CANPacket(0x18DAB0F1, self.PT_BUS, b"\x03\xAA\xAA\x00\x00\x00\x00\x00")
     self.assertFalse(self._tx(not_tester_present))
+
+    # only CAN FD silences the radar after the switch to this safety mode
+    for request in (b"\x02\x10\x03\x00\x00\x00\x00\x00", b"\x03\x28\x83\x03\x00\x00\x00\x00"):
+      self.assertEqual(self.RADAR_DISABLE_ALLOWED, self._tx(libsafety_py.make_CANPacket(0x18DAB0F1, self.PT_BUS, request)))
+
+    # anything else stays blocked, including turning the radar back on
+    for request in (b"\x03\x28\x80\x03\x00\x00\x00\x00", b"\x02\x10\x01\x00\x00\x00\x00\x00", b"\x02\x11\x01\x00\x00\x00\x00\x00",
+                    b"\x04\x14\xFF\xFF\xFF\x00\x00\x00", b"\x02\x10\x03\x00\x00\x00\x00\x01", b"\x03\x28\x83\x03\x01\x00\x00\x00"):
+      self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x18DAB0F1, self.PT_BUS, request)), request)
+
+  def test_radar_response_fwd(self):
+    # the camera shouldn't see the radar's answers to being silenced
+    self.assertEqual(-1 if self.RADAR_DISABLE_ALLOWED else 2, self.safety.safety_fwd_hook(0, 0x18DAF1B0))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x18DAF1B0))
 
   def test_gas_safety_check(self):
     for controls_allowed in [True, False]:
@@ -719,6 +734,8 @@ class TestHondaBoschCANFDLongSafety(TestHondaBoschLongSafety, TestHondaBoschCANF
   PT_BUS = 0
   STEER_BUS = 0
   BUTTONS_BUS = 0
+
+  RADAR_DISABLE_ALLOWED = True
 
   TX_MSGS = [[0xE4, 0], [0x1DF, 0],  [0x1EF, 0], [0x30C, 0], [0x33D, 0], [0x39F, 0], [0x18DAB0F1, 0]]
   FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x33D]}

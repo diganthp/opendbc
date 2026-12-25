@@ -21,7 +21,8 @@ class BoschCar:
     CP_SP = CarInterface.get_params_sp(CP, candidate, fingerprint, [], alpha_long=True, is_release_sp=False, docs=False)
     assert CP.openpilotLongitudinalControl
     self.CI = CarInterface(CP, CP_SP)
-    self.CI.update([])  # fills in the car state the controller reads
+    for _ in range(4):  # fills in the car state the controller reads, long enough without the stock radar to have taken over
+      self.CI.update([])
     self.CC_SP = structs.CarControlSP()
     self.bus = self.CI.CC.CAN.pt
     self.parser = CANParser(DBC[candidate][Bus.pt], [("ACC_CONTROL", 0)], self.bus)

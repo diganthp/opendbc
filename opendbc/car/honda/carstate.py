@@ -62,6 +62,32 @@ class CarState(CarStateBase, CarStateExt):
     self.abs_counter_prev = self.abs_checksum_prev = None
     self.lowspeed_source = 0.0
 
+    # CAN FD with openpilot longitudinal: CarController takes over from the stock radar after startup
+    self.radar_takeover = CP.carFingerprint in HONDA_BOSCH_CANFD and CP.openpilotLongitudinalControl
+    self.radar_takeover_frames = 0
+    self.stock_acc_alive = False
+    self.stock_acc_counter = 0
+    self.canfd_relay_open = False
+    self.camera_steer_seen = False
+    self.camera_steer_counter = 0
+
+  def update_radar_takeover(self, cp):
+    # the radar sends ACC_CONTROL every 2 frames. Assume it's alive until 4 frames pass without one, so we never overlap it
+    self.stock_acc_counter = 0 if len(cp.vl_all["ACC_CONTROL"]["COUNTER"]) else self.stock_acc_counter + 1
+    self.stock_acc_alive = self.stock_acc_counter < 4
+
+    # the camera's STEERING_CONTROL shows up on the powertrain bus until the relay opens (openpilot's own isn't received).
+    # If the camera was never seen, assume it's open after 5 s
+    if len(cp.vl_all["STEERING_CONTROL"]["COUNTER"]):
+      self.camera_steer_seen = True
+      self.camera_steer_counter = 0
+    else:
+      self.camera_steer_counter += 1
+    self.canfd_relay_open = self.camera_steer_counter >= (5 if self.camera_steer_seen else 500)
+
+    # how long CarController has been trying to silence the radar
+    self.radar_takeover_frames = self.radar_takeover_frames + 1 if self.canfd_relay_open and self.stock_acc_alive else 0
+
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -236,6 +262,12 @@ class CarState(CarStateBase, CarStateExt):
     if self.initial_accFault_cleared_timer > 0:
       self.initial_accFault_cleared_timer -= 1
 
+    if self.radar_takeover:
+      self.update_radar_takeover(cp)
+      # Normally takes ~0.1 s. The radar still controls the gas and brakes if it can't be silenced, so don't pretend openpilot does
+      if self.radar_takeover_frames > 2 / DT_CTRL:
+        ret.accFaulted = True
+
     # Gets rid of Pedal Grinding noise when brake is pressed at slow speeds for some models
     if self.CP.carFingerprint in (CAR.HONDA_PILOT, CAR.HONDA_RIDGELINE):
       if ret.brakeDEPRECATED > 0.1:
@@ -273,8 +305,10 @@ class CarState(CarStateBase, CarStateExt):
     return ret, ret_sp
 
   def get_can_parsers(self, CP, CP_SP):
+    # both go silent during the takeover, so NaN frequency to skip the alive checks
+    pt_messages = [("ACC_CONTROL", float("nan")), ("STEERING_CONTROL", float("nan"))] if self.radar_takeover else []
     parsers = {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).pt),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).camera),
     }
     if CP.enableBsm:
