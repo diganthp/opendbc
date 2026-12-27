@@ -12,6 +12,10 @@ from opendbc.car.honda.values import (HONDA_BOSCH, HONDA_BOSCH_RADARLESS, HONDA_
 from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP
 from opendbc.car.common.conversions import Conversions as CV
 
+# CAMERA_MESSAGES, what Honda's camera calls a stop sign
+STOP_SIGN = 89
+STOP_SIGN_AS_SPEED_LIMIT = 121
+
 
 class CarStateExt:
   def __init__(self, CP, CP_SP):
@@ -26,6 +30,10 @@ class CarStateExt:
       speed_bus = cp if (self.CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS - HONDA_BOSCH_CANFD)) else cp_cam
       speed_limit_raw = speed_bus.vl["CAMERA_MESSAGES"]["SPEED_LIMIT_SIGN"] % 32
       ret_sp.speedLimit = speed_limit_raw * 5.0 * CV.MPH_TO_MS if (1 <= speed_limit_raw <= 17) else 0.0
+
+      # 11th gen Accord: reported in place of the speed limit. Civic 2022: next to it
+      ret_sp.stopSign = (speed_bus.vl["CAMERA_MESSAGES"]["SPEED_LIMIT_SIGN"] == STOP_SIGN_AS_SPEED_LIMIT or
+                         speed_bus.vl["CAMERA_MESSAGES"]["ROAD_SIGN"] == STOP_SIGN)
 
     if self.CP_SP.flags & HondaFlagsSP.NIDEC_HYBRID:
       ret.accFaulted = bool(cp.vl["HYBRID_BRAKE_ERROR"]["BRAKE_ERROR_1"] or cp.vl["HYBRID_BRAKE_ERROR"]["BRAKE_ERROR_2"])
